@@ -1,6 +1,6 @@
 {
   "name": "io.github.ksp1retooled.dlss",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "DLSS",
   "description": "NVIDIA DLSS Super Resolution and DLAA for Unity's built-in render pipeline on Windows, through a native plugin that runs NVIDIA's Streamline SDK on Unity's render thread.",
   "unity": "6000.7",
