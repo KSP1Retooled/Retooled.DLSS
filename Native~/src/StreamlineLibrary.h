@@ -1,21 +1,25 @@
 #pragma once
 
 #include <windows.h>
+#include <vulkan/vulkan.h>
 
 #include "sl.h"
 #include "sl_consts.h"
 #include "sl_dlss.h"
+#include "sl_helpers_vk.h"
 
 // The functions of sl.interposer.dll that the plugin calls.
 //
 // The interposer is loaded by path at first use, so that games which never select DLSS don't load it, and so that it is
 // found next to this plugin rather than through the process's DLL search path. Nothing links against
-// sl.interposer.lib, so the plugin never routes Direct3D or DXGI calls through Streamline.
+// sl.interposer.lib, so the plugin never routes Direct3D, DXGI or Vulkan calls through Streamline.
 struct StreamlineLibrary
 {
     decltype(&slInit) Init;
     decltype(&slShutdown) Shutdown;
     decltype(&slSetD3DDevice) SetD3DDevice;
+    decltype(&slSetVulkanInfo) SetVulkanInfo;
+    decltype(&slGetFeatureRequirements) GetFeatureRequirements;
     decltype(&slIsFeatureSupported) IsFeatureSupported;
     decltype(&slGetFeatureVersion) GetFeatureVersion;
     decltype(&slGetFeatureFunction) GetFeatureFunction;

@@ -10,8 +10,10 @@ there. `DlssContext` is the C# side.
 ## Requirements
 
 - An NVIDIA RTX GPU.
-- Direct3D 11 or Direct3D 12. Vulkan is not supported yet. DLSS doesn't run on OpenGL, Linux or macOS.
+- Direct3D 11, Direct3D 12 or Vulkan. DLSS doesn't run on OpenGL, Linux or macOS.
 - On Direct3D 12, a Unity version that has the `IUnityGraphicsD3D12v8` plugin interface.
+- On Vulkan, the plugin must load before Unity creates its device. Its import settings mark it to load on startup,
+  and players load such plugins before they create the device. Leave that setting on.
 
 On anything else a context fails, and `DlssContext.Session` and `context.Status` say why.
 
@@ -62,14 +64,19 @@ its UV coordinates, so Unity's jitter and motion vectors need no vertical flip.
 ## How it works with Unity
 
 Streamline is designed to wrap the application's device and swap chain. A plugin can't give Unity wrapped objects,
-so the plugin uses Streamline's manual hooking mode on the device that Unity created. Two things follow from that:
+so the plugin uses Streamline's manual hooking mode on the device that Unity created. That has these effects:
 
 - Streamline counts presented frames to decide when a released resource is safe to free. Unity owns the swap chain,
   so the package reports each frame instead, by calling the present hooks of Streamline's common plugin directly. The
   hook names are part of the interface between `sl.interposer.dll` and `sl.common.dll`, so they are tied to the
   Streamline version in this package. `DlssSession.PresentHookResult` reports whether they were found.
-- Streamline starts when the first context is created and stops with the graphics device. A game that never creates
-  a context never loads it.
+- Streamline starts when the first context is created and stops with the graphics device. On Direct3D, a game that
+  never creates a context never loads it.
+- On Vulkan, DLSS needs extensions and features that must be turned on when the device is created. Unity creates the
+  device before any C# runs, so the plugin hooks Unity's creation of the Vulkan instance and device. When the machine
+  has an NVIDIA GPU, the plugin starts Streamline for a moment to ask what DLSS needs. It then adds those extensions
+  and features to Unity's instance and device. If the device is created without them, contexts fail with
+  `DlssResult.ErrorVulkanDeviceNotReady`, and the Unity log names what was missing.
 
 The plugin doesn't let Streamline download updated plugins or models.
 
@@ -82,7 +89,7 @@ The plugin doesn't let Streamline download updated plugins or models.
 
 ## Building the plugin
 
-Needs CMake, Ninja, LLVM's `clang-cl` and the Windows SDK.
+Needs CMake, Ninja, LLVM's `clang-cl`, the Windows SDK and the Vulkan SDK's headers.
 
 ```powershell
 Native~/build.ps1 -Test
