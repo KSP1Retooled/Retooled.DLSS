@@ -11,7 +11,7 @@ namespace Retooled.DLSS;
 /// every call runs as a plugin event on the render thread. Methods queue or record those events and return at once.
 /// <see cref="Status"/> and <see cref="Session"/> show what the render thread has done so far.
 ///
-/// Call <see cref="SetApplication"/> once before creating the first context. Direct3D 11 and Direct3D 12 are
+/// Call <see cref="SetApplication"/> once before creating the first context. Direct3D 11, Direct3D 12 and Vulkan are
 /// supported, on NVIDIA RTX GPUs. On anything else the context fails and <see cref="Session"/> says why.
 /// </remarks>
 public sealed class DlssContext : IDisposable
@@ -110,7 +110,7 @@ public sealed class DlssContext : IDisposable
     /// <summary>Records the evaluation of one frame into a command buffer.</summary>
     /// <remarks>
     /// The recorded commands hold this frame's inputs, so record them again every frame and execute them once. DLSS
-    /// leaves the Direct3D 11 state as it found it. On Direct3D 12, Unity restores its own state afterwards.
+    /// leaves the Direct3D 11 state as it found it. On Direct3D 12 and Vulkan, Unity restores its own state afterwards.
     /// </remarks>
     public void Evaluate(CommandBuffer target, in DlssFrame frame)
     {

@@ -53,13 +53,22 @@ public enum DlssResult
     /// <summary>sl.interposer.dll does not carry NVIDIA's signature.</summary>
     ErrorLibraryNotSigned = 1001,
 
-    /// <summary>The graphics API is not Direct3D 11 or Direct3D 12, or Unity lacks the plugin interface for it.</summary>
+    /// <summary>
+    /// The graphics API is not Direct3D 11, Direct3D 12 or Vulkan, or Unity lacks the plugin interface for it.
+    /// </summary>
     ErrorUnsupportedGraphicsApi = 1002,
 
     ErrorNotStarted = 1003,
 
     /// <summary><see cref="DlssContext.SetApplication"/> was not called before the first context.</summary>
     ErrorNoApplicationIdentity = 1004,
+
+    /// <summary>
+    /// Unity created its Vulkan device without the extensions and features that DLSS needs. The plugin adds them when
+    /// Unity creates the device, so the plugin must load on startup, and the GPU must have them. The Unity log names
+    /// the one that was missing.
+    /// </summary>
+    ErrorVulkanDeviceNotReady = 1005,
 
     /// <summary>The step has not happened yet.</summary>
     NotRun = int.MaxValue,

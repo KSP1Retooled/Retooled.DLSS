@@ -3,19 +3,23 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
-// Unity's D3D11 and D3D12 headers expect the Direct3D and DXGI types to be declared already.
+// Unity's graphics headers expect the Direct3D, DXGI and Vulkan types to be declared already.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi.h>
+#include <vulkan/vulkan.h>
 
 #include "Dlss.h"
 #include "IUnityGraphics.h"
 #include "IUnityGraphicsD3D11.h"
 #include "IUnityGraphicsD3D12.h"
+#include "IUnityGraphicsVulkan.h"
 #include "IUnityInterface.h"
 #include "IUnityLog.h"
+#include "VulkanSetup.h"
 
 namespace
 {
@@ -83,7 +87,22 @@ namespace
     IUnityLog* unityLog;
     IUnityGraphicsD3D11* d3d11;
     IUnityGraphicsD3D12v8* d3d12;
+    IUnityGraphicsVulkanV2* vulkan;
     UnityGfxRenderer renderer = kUnityGfxRendererNull;
+
+    // On Vulkan, Streamline needs a view of each texture. The plugin makes new views every frame and destroys them once
+    // the GPU has finished that frame. It can't keep one view for each image handle, because Unity can destroy a
+    // texture and then create another one with the same handle. Used on the render thread only.
+    struct RetiredView
+    {
+        VkImageView view;
+        unsigned long long frame;
+    };
+
+    VkDevice vulkanDevice;
+    PFN_vkCreateImageView createImageView;
+    PFN_vkDestroyImageView destroyImageView;
+    std::vector<RetiredView> retiredViews;
 
     std::mutex sessionMutex;
     dlss::Session session;
@@ -109,6 +128,39 @@ namespace
         unityLog->Log(unityType, text.c_str(), "", 0);
     }
 
+    void DestroyRetiredViews(unsigned long long safeFrame, bool all)
+    {
+        std::erase_if(retiredViews, [&](const RetiredView& retired) {
+            if (!all && retired.frame > safeFrame)
+                return false;
+            destroyImageView(vulkanDevice, retired.view, nullptr);
+            return true;
+        });
+    }
+
+    void SetUpVulkan()
+    {
+        vulkan = UNITY_GET_INTERFACE(interfaces, IUnityGraphicsVulkanV2);
+        if (vulkan == nullptr)
+            return;
+
+        UnityVulkanInstance instance = vulkan->Instance();
+        auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+            instance.getInstanceProcAddr(instance.instance, "vkGetDeviceProcAddr"));
+        vulkanDevice = instance.device;
+        createImageView = reinterpret_cast<PFN_vkCreateImageView>(getDeviceProcAddr(vulkanDevice, "vkCreateImageView"));
+        destroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(getDeviceProcAddr(vulkanDevice, "vkDestroyImageView"));
+
+        // DLSS runs compute shaders, which can't run inside a render pass. It also binds its own pipeline and
+        // descriptors, so Unity has to restore its own state afterwards.
+        UnityVulkanPluginEventConfig config{};
+        config.renderPassPrecondition = kUnityVulkanRenderPass_EnsureOutside;
+        config.graphicsQueueAccess = kUnityVulkanGraphicsQueueAccess_DontCare;
+        config.flags = kUnityVulkanEventConfigFlag_EnsurePreviousFrameSubmission
+            | kUnityVulkanEventConfigFlag_ModifiesCommandBuffersState;
+        vulkan->ConfigureEvent(EvaluateEvent, &config);
+    }
+
     void UNITY_INTERFACE_API OnGraphicsDeviceEvent(UnityGfxDeviceEventType type)
     {
         if (type == kUnityGfxDeviceEventInitialize)
@@ -116,21 +168,27 @@ namespace
             renderer = graphics->GetRenderer();
             d3d11 = nullptr;
             d3d12 = nullptr;
+            vulkan = nullptr;
             // Version 8 is the first that lets a plugin ask Unity for a resource state.
             if (renderer == kUnityGfxRendererD3D11)
                 d3d11 = UNITY_GET_INTERFACE(interfaces, IUnityGraphicsD3D11);
             if (renderer == kUnityGfxRendererD3D12)
                 d3d12 = UNITY_GET_INTERFACE(interfaces, IUnityGraphicsD3D12v8);
+            if (renderer == kUnityGfxRendererVulkan)
+                SetUpVulkan();
         }
         else if (type == kUnityGfxDeviceEventShutdown)
         {
             // Streamline must shut down before the device is destroyed.
             dlss::Stop();
+            if (vulkan != nullptr)
+                DestroyRetiredViews(0, true);
             std::lock_guard lock(sessionMutex);
             session = dlss::Session{};
             renderer = kUnityGfxRendererNull;
             d3d11 = nullptr;
             d3d12 = nullptr;
+            vulkan = nullptr;
         }
     }
 
@@ -138,7 +196,11 @@ namespace
     dlss::Session StartSession()
     {
         dlss::Session started;
-        if (d3d11 != nullptr || d3d12 != nullptr)
+        if (vulkan != nullptr && !VulkanDeviceReady())
+        {
+            started.initResult = dlss::ErrorVulkanDeviceNotReady;
+        }
+        else if (d3d11 != nullptr || d3d12 != nullptr || vulkan != nullptr)
         {
             std::string project;
             std::string version;
@@ -155,8 +217,27 @@ namespace
             application.engineVersion = version.c_str();
             application.runtimeDirectory = runtime.c_str();
 
-            void* device = d3d12 != nullptr ? static_cast<void*>(d3d12->GetDevice()) : d3d11->GetDevice();
-            dlss::GraphicsApi api = d3d12 != nullptr ? dlss::GraphicsApi::Direct3D12 : dlss::GraphicsApi::Direct3D11;
+            void* device = nullptr;
+            dlss::GraphicsApi api = dlss::GraphicsApi::Direct3D11;
+            dlss::VulkanDevice unityVulkanDevice{};
+            if (d3d11 != nullptr)
+                device = d3d11->GetDevice();
+
+            if (d3d12 != nullptr)
+            {
+                device = d3d12->GetDevice();
+                api = dlss::GraphicsApi::Direct3D12;
+            }
+
+            if (vulkan != nullptr)
+            {
+                UnityVulkanInstance instance = vulkan->Instance();
+                unityVulkanDevice = {
+                    instance.instance, instance.physicalDevice, instance.device, instance.queueFamilyIndex};
+                device = &unityVulkanDevice;
+                api = dlss::GraphicsApi::Vulkan;
+            }
+
             // An sl::LogLevel: off, default or verbose.
             int32_t streamlineLevel = logLevel == LogOff ? 0 : logLevel == LogVerbose ? 2 : 1;
             started = dlss::Start(device, api, application, streamlineLevel, OnLog);
@@ -193,6 +274,57 @@ namespace
         context.status.stage = result == dlss::Ok ? Stage::Ready : Stage::Failed;
     }
 
+    // Asks Unity to move a texture into the layout that DLSS needs, then makes a view of it for Streamline.
+    bool AccessImage(void* texture, VkImageLayout layout, VkAccessFlags access, dlss::VulkanImage& result)
+    {
+        UnityVulkanImage image{};
+        VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        if (!vulkan->AccessTexture(texture, &subresource, layout, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, access,
+                kUnityVulkanResourceAccess_PipelineBarrier, &image))
+            return false;
+
+        VkImageViewCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        create.image = image.image;
+        create.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        create.format = image.format;
+        create.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (createImageView(vulkanDevice, &create, nullptr, &view) != VK_SUCCESS)
+            return false;
+
+        result = {image.image, view, static_cast<uint32_t>(layout), static_cast<uint32_t>(image.format),
+            image.extent.width, image.extent.height, image.usage};
+        return true;
+    }
+
+    // Fills the color, depth, motion and output images and returns the command buffer to record into, or null.
+    VkCommandBuffer AccessVulkanImages(const dlss::Frame& frame, dlss::VulkanImage* images)
+    {
+        constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        constexpr VkAccessFlags readAccess = VK_ACCESS_SHADER_READ_BIT;
+        bool accessed = AccessImage(frame.color, read, readAccess, images[0])
+            && AccessImage(frame.depth, read, readAccess, images[1])
+            && AccessImage(frame.motion, read, readAccess, images[2])
+            && AccessImage(frame.output, VK_IMAGE_LAYOUT_GENERAL, readAccess | VK_ACCESS_SHADER_WRITE_BIT, images[3]);
+
+        // Unity may record barriers into the command buffer while it gives out the textures, so the recording state is
+        // read after that.
+        UnityVulkanRecordingState recording{};
+        bool recordingKnown = vulkan->CommandRecordingState(&recording, kUnityVulkanGraphicsQueueAccess_DontCare);
+        unsigned long long frameNumber = recording.currentFrameNumber;
+        if (recordingKnown)
+            DestroyRetiredViews(recording.safeFrameNumber, false);
+        for (int i = 0; i < 4; i++)
+        {
+            if (images[i].view != nullptr)
+                retiredViews.push_back({static_cast<VkImageView>(images[i].view), frameNumber});
+        }
+
+        if (!accessed || !recordingKnown)
+            return VK_NULL_HANDLE;
+        return recording.commandBuffer;
+    }
+
     void Evaluate(const FrameSlot& slot)
     {
         Context& context = *slot.context;
@@ -224,7 +356,17 @@ namespace
             d3d12->RequestResourceState(static_cast<ID3D12Resource*>(frame.output), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        int32_t result = dlss::Evaluate(context.viewport, frame, commandList);
+        dlss::VulkanImage images[4]{};
+        const dlss::VulkanImage* vulkanImages = nullptr;
+        if (vulkan != nullptr)
+        {
+            commandList = AccessVulkanImages(frame, images);
+            if (commandList == nullptr)
+                return;
+            vulkanImages = images;
+        }
+
+        int32_t result = dlss::Evaluate(context.viewport, frame, commandList, vulkanImages);
         uint64_t videoMemory = dlss::VideoMemory(context.viewport);
 
         std::lock_guard lock(context.mutex);
@@ -270,6 +412,7 @@ extern "C"
         graphics = UNITY_GET_INTERFACE(interfaces, IUnityGraphics);
         unityLog = UNITY_GET_INTERFACE(interfaces, IUnityLog);
         graphics->RegisterDeviceEventCallback(OnGraphicsDeviceEvent);
+        InterceptVulkanInitialization(interfaces, OnLog);
 
         // A plugin loaded after the device was created misses the initialize event.
         OnGraphicsDeviceEvent(kUnityGfxDeviceEventInitialize);
